@@ -69,7 +69,9 @@ function buildLines(d){
   L.push(lr('Subtotal', rp(d.subtotal)));
   if(Number(d.discount_total)>0) L.push(lr('Diskon', '-'+rp(d.discount_total)));
   L.push(lr('TOTAL', rp(d.grand_total)));
-  L.push(lr('Bayar ('+(PAY[d.payment_method]||d.payment_method)+')', d.cash_received!=null ? rp(d.cash_received) : rp(d.grand_total)));
+  if(d.payments && d.payments.length){
+    d.payments.forEach(x=>L.push(lr('Bayar '+(PAY[x.method]||x.method)+(x.name?' ('+x.name+')':''), rp(x.amount))));
+  } else L.push(lr('Bayar ('+(PAY[d.payment_method]||d.payment_method)+')', d.cash_received!=null ? rp(d.cash_received) : rp(d.grand_total)));
   if(d.cash_change!=null) L.push(lr('Kembali', rp(d.cash_change)));
   L.push(hr);
   L.push(center('Terima kasih!'));
