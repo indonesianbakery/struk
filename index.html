@@ -24,12 +24,20 @@ pre{font-family:"Courier New",ui-monospace,monospace;font-size:13px;line-height:
 .btn{display:block;width:100%;margin-top:14px;padding:14px;border:none;border-radius:12px;background:var(--g);color:#fff;font-size:15px;font-weight:700;cursor:pointer;}
 .muted{color:var(--text2);text-align:center;font-size:13px;margin-top:14px;}
 .msg{text-align:center;padding:60px 10px;color:var(--text2);}
+.bill-st{display:inline-block;margin:6px auto 0;padding:5px 12px;border-radius:20px;font-weight:800;font-size:13px;}
+.bill-st.due{background:#FDECEA;color:#C62828;} .bill-st.paid{background:#E6F4EA;color:#1E7B34;} .bill-st.cancel{background:#eee;color:#666;}
+.qris{margin-top:16px;background:#fff;border:1.5px solid var(--border);border-radius:16px;padding:16px;text-align:center;}
+.qris .amt{font-size:26px;font-weight:900;color:var(--g);margin:4px 0 8px;font-family:"Courier New",monospace;}
+.qris canvas{width:240px;height:240px;image-rendering:pixelated;}
+.qris .mn{font-weight:800;margin-top:6px;} .qris .nm{font-size:12px;color:var(--text2);}
+.qris .hint{font-size:13px;color:var(--text2);margin-top:10px;line-height:1.45;}
 </style>
 </head>
 <body>
 <div class="wrap" id="app"><div class="msg">Memuat struk…</div></div>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
 const sb = supabase.createClient('https://usfehuwxyvqvjhveeoxx.supabase.co', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVzZmVodXd4eXZxdmpodmVlb3h4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODEzNDg1MzcsImV4cCI6MjA5NjkyNDUzN30.8zEUKF1qcBUXyGu3a50k2v92UbdXKbZ2xhJnb2blobY', { auth:{ persistSession:false, autoRefreshToken:false, detectSessionInUrl:false } });
 const BRANCHES = { melur:'Jl. Melur', delima:'Jl. Delima' };
@@ -112,8 +120,79 @@ async function sharePDF(d, lines){
     else { const a=document.createElement('a'); a.href=URL.createObjectURL(file); a.download=name; document.body.appendChild(a); a.click(); a.remove(); }
   }catch(e){ if(!e || e.name!=='AbortError') alert('Gagal bikin PDF'); }
 }
+// ===== TAGIHAN (pesanan online yang belum dibayar) + QRIS dengan nominal =====
+function crc16(str){ let c=0xFFFF; for(const b of new TextEncoder().encode(str)){ c^=b<<8; for(let i=0;i<8;i++) c=(c&0x8000)?((c<<1)^0x1021)&0xFFFF:(c<<1)&0xFFFF; } return c.toString(16).toUpperCase().padStart(4,'0'); }
+function qrisWithAmount(payload, amount){
+  let p = payload.replace(/6304[0-9A-Fa-f]{4}$/,'');
+  if(!amount || amount<=0) return payload;
+  p = p.replace(/^000201010211/, '000201010212');
+  const amt = String(Math.round(amount)), tag54 = '54'+String(amt.length).padStart(2,'0')+amt;
+  // sisipkan tag 54 (nominal) sebelum tag 58 (negara)
+  let out = '', i = 0, done = false;
+  while(i < p.length){ const id=p.substr(i,2), len=parseInt(p.substr(i+2,2),10), seg=p.substr(i,4+len); if(id==='54'){ i+=4+len; continue; } if(!done && id==='58'){ out+=tag54; done=true; } out+=seg; i+=4+len; }
+  if(!done) out += tag54;
+  out += '6304'; return out + crc16(out);
+}
+function billLines(d, sisa){
+  const L = [];
+  (ADDRESS[d.branch_id] ? wrap(ADDRESS[d.branch_id]) : [BRANCHES[d.branch_id]||'']).forEach(x=>L.push(center(x)));
+  L.push(''); L.push(center('TAGIHAN #'+d.id)); L.push(center('Kepada: '+(d.customer_name||'-')));
+  if(d.pickup_at) L.push(center('Ambil: '+new Date(d.pickup_at).toLocaleString('id-ID',{timeZone:'Asia/Jakarta',day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})));
+  L.push(hr);
+  (d.items||[]).forEach(i=>{
+    wrap(i.name + (i.is_gift?' (GRATIS)':'')).forEach(x=>L.push(x));
+    L.push(lr('  '+i.qty+' x @'+rp(i.price), i.is_gift ? 'Rp0' : rp(i.qty*i.price)));
+    if(!i.is_gift && Number(i.item_discount)>0) L.push(lr('  Diskon', '-'+rp(i.item_discount)));
+  });
+  L.push(hr);
+  if(Number(d.discount_total)>0) L.push(lr('Diskon', '-'+rp(d.discount_total)));
+  L.push(lr('TOTAL', rp(d.total)));
+  if(Number(d.dp)>0) L.push(lr('Sudah dibayar (DP)', '-'+rp(d.dp)));
+  L.push(lr(d.status==='diambil' ? 'SISA' : 'SISA BAYAR', rp(sisa)));
+  if(d.note){ L.push(hr); wrap('Catatan: '+d.note).forEach(x=>L.push(x)); }
+  L.push(hr); L.push(center('Terima kasih!')); L.push(center('IG @'+IG));
+  return L.join('\n').split('\n');
+}
+async function showBill(app, token){
+  const { data: d, error } = await sb.rpc('get_public_bill', { p_token: token });
+  if(error || !d){ app.innerHTML='<div class="msg">🍞<br><br>Tagihan tidak ditemukan.</div>'; return; }
+  document.title = 'Tagihan #'+d.id+' · Indonesian Bakery';
+  const sisa = Math.max(0, Number(d.total||0) - Number(d.dp||0));
+  const paid = d.status==='diambil' || sisa===0, cancel = d.status==='batal';
+  const st = cancel ? '<span class="bill-st cancel">DIBATALKAN</span>' : paid ? '<span class="bill-st paid">✅ LUNAS</span>' : '<span class="bill-st due">BELUM DIBAYAR</span>';
+  const lines = billLines(d, paid && d.status==='diambil' ? 0 : sisa);
+  const q = d.qris;
+  app.innerHTML = '<div class="card"><div class="wm"></div><img class="logo" alt="Indonesian Bakery"><div style="text-align:center;margin-bottom:8px">'+st+'</div><pre></pre></div>'
+    + (!paid && !cancel && q ? '<div class="qris"><div style="font-weight:800">Bayar pakai QRIS</div><div class="amt">'+rp(sisa)+'</div><canvas id="qr"></canvas><div class="mn">'+(q.name||'')+'</div><div class="nm">NMID: '+(q.nmid||'-')+'</div>'
+        + '<div class="hint">Scan pakai m-banking / e-wallet apa aja.<br>Nominal udah otomatis keisi.<br><b>Setelah bayar, kirim bukti bayar ke chat WhatsApp ini ya 🙏</b></div>'
+        + '<button class="btn ghost" id="b-qr">⬇️ Simpan gambar QRIS</button></div>' : '')
+    + '<button class="btn" id="b-pdf">📄 Download / Bagikan PDF</button>'
+    + '<div class="muted">Tagihan digital · Indonesian Bakery'+(ADDRESS[d.branch_id]?'<br>'+ADDRESS[d.branch_id]:'')+'</div>';
+  const logoUrl = logoCanvas().toDataURL('image/png');
+  app.querySelector('.logo').src = logoUrl; app.querySelector('.wm').style.backgroundImage = 'url('+logoUrl+')';
+  const pre = app.querySelector('pre'); pre.textContent = lines.join('\n');
+  const fit = ()=>{ const w = app.querySelector('.card').clientWidth - 28; pre.style.fontSize = Math.max(11, Math.min(18, Math.floor(w/(W*0.61)))) + 'px'; };
+  fit(); window.addEventListener('resize', fit);
+  document.getElementById('b-pdf').onclick = ()=>sharePDF(Object.assign({}, d, { id: 'tagihan-'+d.id }), lines);
+  const cv = document.getElementById('qr');
+  if(cv && window.qrcode){
+    const qr = qrcode(0, 'M'); qr.addData(qrisWithAmount(q.payload, sisa)); qr.make();
+    const n = qr.getModuleCount(), m = 4, sc = 8; cv.width = cv.height = (n+m*2)*sc;
+    const ctx = cv.getContext('2d'); ctx.fillStyle='#fff'; ctx.fillRect(0,0,cv.width,cv.height); ctx.fillStyle='#000';
+    for(let r=0;r<n;r++) for(let c=0;c<n;c++) if(qr.isDark(r,c)) ctx.fillRect((c+m)*sc,(r+m)*sc,sc,sc);
+    document.getElementById('b-qr').onclick = ()=>{
+      const out = document.createElement('canvas'), pad = 30; out.width = cv.width + pad*2; out.height = cv.height + 150;
+      const o = out.getContext('2d'); o.fillStyle='#fff'; o.fillRect(0,0,out.width,out.height); o.drawImage(cv, pad, 70);
+      o.fillStyle='#000'; o.textAlign='center'; o.font='bold 26px sans-serif'; o.fillText('QRIS · '+(q.name||''), out.width/2, 40);
+      o.font='bold 30px monospace'; o.fillText(rp(sisa)+' · Tagihan #'+d.id, out.width/2, cv.height+115);
+      const a = document.createElement('a'); a.href = out.toDataURL('image/png'); a.download = 'QRIS-tagihan-'+d.id+'.png'; document.body.appendChild(a); a.click(); a.remove();
+    };
+  }
+}
 (async function(){
   const app=document.getElementById('app');
+  const bt=new URLSearchParams(location.search).get('b');
+  if(bt){ await showBill(app, bt); return; }
   const t=new URLSearchParams(location.search).get('t');
   if(!t){ app.innerHTML='<div class="msg">🍞<br><br>Scan QR di struk kamu ya.</div>'; return; }
   const { data, error } = await sb.rpc('get_public_receipt', { p_token: t });
